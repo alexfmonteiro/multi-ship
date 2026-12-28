@@ -301,6 +301,25 @@ Credential lookup order per variable: `os.environ` first, then the dotenv file. 
 
 > **Stdlib-only.** The Telegram backend uses only `urllib` and `pathlib` — no `python-telegram-bot`, `requests`, or any extra package. `pyproject.toml dependencies` stays `[]`.
 
+### A custom notify command, and two channels at once
+
+Any other `notify` value is a shell command. It gets the summary on stdin, and its exit code is ignored. For
+example, a small script on your `PATH` that posts stdin to a chat gateway:
+
+```json
+"notify": "wa-notify"
+```
+
+To move from Telegram to another channel, run both for a while. `notify` takes one command, so read stdin once and
+send it twice:
+
+```json
+"notify": "m=$(cat); printf '%s' \"$m\" | wa-notify; printf '%s' \"$m\" | head -c 4000 | curl -sS -o /dev/null \"https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage\" -d \"chat_id=$TELEGRAM_CHAT_ID\" --data-urlencode text@-"
+```
+
+Export the variables in the shell that runs `multi-ship`: the `.env` fallback works only for the built-in
+`"telegram"` value.
+
 ### The role→model map
 
 The `roles` object controls which Claude tier fills each role in the

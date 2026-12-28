@@ -5,6 +5,7 @@ All notable changes to multi-ship will be documented in this file.
 ## Unreleased
 
 ### Added
+- README: how to use a custom `notify` command, and how to send the summary to two channels.
 - Optional `base_branch` config key (default `"main"`). `ship-one` opens PRs against it
   and passes it to the build workflow, which diffs against it instead of a hardcoded
   `main`.
