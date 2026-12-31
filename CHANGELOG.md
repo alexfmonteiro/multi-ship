@@ -13,6 +13,11 @@ All notable changes to multi-ship will be documented in this file.
   template no longer sets `base_branch`, so new projects use the detected branch.
 
 ### Changed
+- A PR is no longer merged when the cold judge could not run. A judge crash, a missing,
+  unreadable or malformed verdict, or a blocked judge (`judged: false`) is retried once.
+  If the PR is still not judged, it stays open, the item fails with
+  `failure_kind: judge_unavailable`, and the run stops unless `--continue-on-failure` is
+  set. The end-of-run notification lists the PR. Quota exhaustion still pauses the run.
 - `ship-one` branch hygiene no longer runs `git merge --ff-only` in the operator's
   checkout. It fetches `origin/<base_branch>` and rebases the build branch onto it in
   a separate worktree.
@@ -42,9 +47,7 @@ All notable changes to multi-ship will be documented in this file.
   bookkeeping still pauses the item.
 - A hung `claude -p` (subprocess timeout) is now a per-item `ClaudeError` instead of an
   uncaught `TimeoutExpired` that crashed the whole run before notification.
-- The documented judge fail-open is now implemented: a judge crash or a judge session
-  that writes no fresh `verdict-<id>.json` logs and proceeds to merge instead of
-  failing the item; stale verdicts from prior rounds are never trusted (mtime guard).
+- Stale judge verdicts from prior rounds are never trusted (mtime guard).
 - The `--fix` path now applies the same fresh-report + failed-status discipline as the
   first build (a failed fix keeps the builder's `failure_kind`; a crashed fix is an
   honest error, not a re-judge of stale data).

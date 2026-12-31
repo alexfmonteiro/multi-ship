@@ -128,7 +128,8 @@ multi-ship <specs...>  →  driver:
           → reads spec DoD + PR diff + CI status ONLY → verdict-<id>.json {ok, reason}
           ok=false → driver re-dispatches ship-one with the reason to FIX → re-judge;
                      still ok=false after that 1 retry → stop loop + notify (NOTHING merged)
-          judge error → FAIL-OPEN: log, proceed (a flaky judge can't trap the run)
+          judge could not run → retry the judge once; still not judged → leave the PR
+                     open, failure_kind=judge_unavailable, stop loop + notify
     4. driver merges (deterministic, shell): gh pr merge --squash --delete-branch;
           bookkeeping via fresh `claude -p "{config.complete_cmd}"` (a skill,
           can't run in-process; skipped if "none"/"") → mark shipped
@@ -172,7 +173,10 @@ Replaces the per-item body of both old autonomous skills.
 ### judge-shipped (skill) — Steal ②
 - Independent `claude -p`, fed ONLY spec DoD + PR diff + CI status (never the builder's
   transcript → cold read). Returns `verdict-<id>.json {ok, reason}`.
-- Driver re-dispatches the fix at most once, then stops. **Fail-open** on judge error.
+- Driver re-dispatches the fix at most once, then stops.
+- **Fail-closed** when the judge can't run (crash, no usable verdict, or a blocked judge
+  writing `judged: false`): one judge retry, then the PR stays open and the item fails
+  with `failure_kind: judge_unavailable`. Quota exhaustion pauses the run instead.
 
 ### dream-run (skill) — Steal ③
 - Reads `HANDOFF.md` + item reports; writes `dream-proposals.md` (proposed CLAUDE.md
@@ -258,7 +262,7 @@ The template ships with neutral placeholders; a worked example for a real projec
 ## Error handling
 
 - **No silent failures.** Off-script → notify + stop (never best-effort continue).
-- **Judge fail-open**, build/CI fail-closed.
+- **Judge and build/CI fail-closed.** A PR the judge could not review is never merged.
 - **Crash resumability:** run-log written after every item; `--resume` skips shipped.
 - **Operator dirty state:** snapshot at start; if it changes unexpectedly, stop and ask
   — never revert/rename/delete.
