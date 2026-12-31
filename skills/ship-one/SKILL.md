@@ -249,9 +249,10 @@ Definition of Done section verbatim, not from your own assessment of what was do
 `failure_kind` is a closed vocabulary you set ONLY when `status: failed`, per the stop
 site: `config_error` (§1), `plan_gate_rework` (§3), `ci_failed` (§4), `needs_redesign`
 (§5). Omit it on `awaiting_judge`. The driver owns the remaining kinds —
-`judge_rejected` (a cold-judge rejection it can't fix) and `error` (an unexpected
-exception) — so do not set those yourself. `parent_notes` surfaces in the operator
-notification and the `multi-ship status` table; keep it secret-free per §8 hygiene.
+`judge_rejected` (a cold-judge rejection it can't fix), `judge_unavailable` (the judge
+could not run, so the PR stays open) and `error` (an unexpected exception) — so do not
+set those yourself. `parent_notes` surfaces in the operator notification and the
+`multi-ship status` table; keep it secret-free per §8 hygiene.
 
 ---
 

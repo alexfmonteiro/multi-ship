@@ -73,9 +73,15 @@ def compare_git_state(before: dict, after: dict, fast_forward: bool = False) -> 
 
 def format_notification(shipped: list[str], stopped_at, followups: list[str],
                         run_log_path: str, followups_path,
-                        stop_kind=None, stop_notes=None, bookkeeping=None) -> str:
+                        stop_kind=None, stop_notes=None, bookkeeping=None,
+                        not_judged=None) -> str:
     lines = []
-    status = "✅ all shipped" if stopped_at is None else f"⚠️ stopped at {stopped_at}"
+    if stopped_at is not None:
+        status = f"⚠️ stopped at {stopped_at}"
+    elif not_judged:
+        status = "⚠️ finished with PRs not judged"
+    else:
+        status = "✅ all shipped"
     lines.append(f"multi-ship: {status}")
     lines.append(f"shipped ({len(shipped)}): {', '.join(shipped) if shipped else 'none'}")
     if stopped_at:
@@ -88,6 +94,10 @@ def format_notification(shipped: list[str], stopped_at, followups: list[str],
             if len(why) > 300:
                 why = why[:300] + "…"
             lines.append(f"why: {why}")
+    if not_judged:
+        lines.append(f"not judged ({len(not_judged)}) — the judge could not run, "
+                     "PR left open; review it by hand:")
+        lines.extend(f"  - {sid}: {pr} ({reason})" for sid, pr, reason in not_judged)
     if bookkeeping:
         lines.append(f"bookkeeping failed ({len(bookkeeping)}) — merged, but complete_cmd "
                      "did not finish; run it by hand:")

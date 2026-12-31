@@ -29,7 +29,7 @@ Invoked as: `/judge-shipped <spec-path> <pr-url>`
 - `<spec-path>`: absolute path to the spec file (e.g. `/repo/docs/specs/P15.md`)
 - `<pr-url>`: full GitHub PR URL (e.g. `https://github.com/owner/repo/pull/123`)
 
-If either argument is missing or malformed, go directly to **Fail-open** (§4).
+If either argument is missing or malformed, go directly to **Not judged** (§4).
 
 ---
 
@@ -107,24 +107,26 @@ verbatim to `ship-one --fix "<reason>"` — if it's vague, the fix will be vague
 
 ---
 
-## 4. Fail-open
+## 4. Not judged
 
 If you cannot run the judgment — missing arguments, `gh pr diff` is unfetchable, the spec
 file does not exist, or any other hard blocker — write:
 
 ```json
 {
-  "ok": true,
-  "reason": "judge could not run — fail-open: <one-line description of the blocker>"
+  "ok": false,
+  "judged": false,
+  "reason": "judge could not run: <one-line description of the blocker>"
 }
 ```
 
-A broken or blocked judge must never trap the run. The driver logs the fail-open and
-proceeds to merge. This is a deliberate design choice: false-negatives (merging something
-the judge couldn't review) are recoverable; a trapped run is not.
+Never write `ok: true` for a PR you could not review. `judged: false` tells the driver
+this is not a rejection, so it does not dispatch a fix. The driver retries the judge once.
+If the judge is still blocked, the driver leaves the PR open and fails the item with
+`failure_kind: judge_unavailable`.
 
 Do not attempt partial judgment. Either you can complete the full cold read or you
-fail-open. Partial verdicts create false confidence.
+report "not judged". Partial verdicts create false confidence.
 
 ---
 

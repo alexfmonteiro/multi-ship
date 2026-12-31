@@ -621,54 +621,110 @@ def test_seconds_until_reset_parses_tz_phrase():
     assert driver._seconds_until_reset(None) is None
 
 # ---------------------------------------------------------------------------
-# Judge fail-open: a judge crash or a judge that writes no fresh verdict must
-# NOT fail the item — README contract: "judge error → fail-open: log, proceed".
-# Quota during the judge still pauses (it is not a judge failure).
+# Judge unavailable: a judge that could not run is retried once, then the PR is
+# left open and the item fails. Quota during the judge still pauses (it is not a
+# judge failure).
 # ---------------------------------------------------------------------------
 
-def test_judge_crash_fails_open_and_merges(tmp_path, monkeypatch):
-    state = tmp_path / ".multi-ship"
-    def fake_run(prompt, repo, timeout=7200):
-        if prompt.startswith("/ship-one"):
-            (state / "item-a.md.json").write_text(json.dumps(
-                {"status": "awaiting_judge", "pr": "http://pr/1", "branch": "spec/a"}))
-            return {"result": "built"}
-        if prompt.startswith("/judge-shipped"):
-            raise claude_cli.ClaudeError("judge session crashed")
-        return {"result": "ok"}
-    monkeypatch.setattr(claude_cli, "run", fake_run)
-    merges = []
-    monkeypatch.setattr(driver, "_merge_pr", lambda pr, repo: merges.append(pr))
-    monkeypatch.setattr(driver, "_caffeinate", lambda: None)
-    monkeypatch.setattr(driver, "_kill_caffeinate", lambda *a: None)
-    result = driver.run_loop(repo=str(tmp_path), specs=["a.md"], cfg=_cfg(),
-                             stop_on_failure=True, state_dir=state)
-    assert result["shipped"] == ["a.md"]
-    assert merges == ["http://pr/1"]
+def _crash(vpath):
+    raise claude_cli.ClaudeError("judge session crashed")
 
-def test_judge_writes_no_fresh_verdict_fails_open(tmp_path, monkeypatch):
-    """Judge session returns fine but never (re)writes verdict-<id>.json: a STALE
-    verdict from a prior round must not be trusted — fail-open instead."""
-    state = tmp_path / ".multi-ship"; state.mkdir(parents=True)
-    # Stale verdict from a previous round, saying REJECT. It must be ignored.
-    (state / "verdict-a.md.json").write_text(json.dumps({"ok": False, "reason": "old"}))
+_UNAVAILABLE_JUDGES = {
+    "crash": _crash,
+    "missing_verdict": lambda vpath: None,
+    "unreadable_verdict": lambda vpath: vpath.write_text("{not json"),
+    "undecodable_verdict": lambda vpath: vpath.write_bytes(b"\xff\xfe"),
+    "non_dict_verdict": lambda vpath: vpath.write_text("[]"),
+    "non_boolean_ok": lambda vpath: vpath.write_text(json.dumps({"ok": "false"})),
+    "blocked_judge": lambda vpath: vpath.write_text(json.dumps(
+        {"ok": False, "judged": False, "reason": "judge could not run: no diff"})),
+    "blocked_judge_old_skill": lambda vpath: vpath.write_text(json.dumps(
+        {"ok": True, "reason": "judge could not run — fail-open: no diff"})),
+}
+
+def _run_with_judge(tmp_path, monkeypatch, judge, specs, stop_on_failure=True):
+    """Run the loop with `judge(sid, call_number, vpath)` as the judge session."""
+    state = tmp_path / ".multi-ship"
+    seen = {"prompts": [], "merges": [], "messages": []}
     def fake_run(prompt, repo, timeout=7200):
+        seen["prompts"].append(prompt)
         if prompt.startswith("/ship-one"):
-            (state / "item-a.md.json").write_text(json.dumps(
-                {"status": "awaiting_judge", "pr": "http://pr/1", "branch": "spec/a"}))
-            return {"result": "built"}
-        if prompt.startswith("/judge-shipped"):
-            return {"result": "judged but wrote nothing"}
+            sid = prompt.split()[1]
+            (state / f"item-{sid}.json").write_text(json.dumps(
+                {"status": "awaiting_judge", "pr": f"http://pr/{sid}", "branch": "b"}))
+        elif prompt.startswith("/judge-shipped"):
+            sid = prompt.split()[1]
+            calls = sum(p.startswith(f"/judge-shipped {sid} ") for p in seen["prompts"])
+            judge(sid, calls, state / f"verdict-{sid}.json")
         return {"result": "ok"}
     monkeypatch.setattr(claude_cli, "run", fake_run)
-    merges = []
-    monkeypatch.setattr(driver, "_merge_pr", lambda pr, repo: merges.append(pr))
+    monkeypatch.setattr(claude_cli, "probe_quota", lambda repo: (True, None))
+    monkeypatch.setattr(driver, "_merge_pr", lambda pr, repo: seen["merges"].append(pr))
     monkeypatch.setattr(driver, "_caffeinate", lambda: None)
-    monkeypatch.setattr(driver, "_kill_caffeinate", lambda *a: None)
-    result = driver.run_loop(repo=str(tmp_path), specs=["a.md"], cfg=_cfg(),
-                             stop_on_failure=True, state_dir=state)
-    assert result["shipped"] == ["a.md"]  # fail-open, not judge_rejected via stale file
-    assert merges == ["http://pr/1"]
+    monkeypatch.setattr(driver.endrun, "run_notify",
+                        lambda cmd, msg: seen["messages"].append(msg))
+    result = driver.run_loop(repo=str(tmp_path), specs=specs, cfg=_cfg(),
+                             stop_on_failure=stop_on_failure, state_dir=state)
+    log = json.loads((state / "run-log.json").read_text())
+    return result, {it["id"]: it for it in log["items"]}, seen
+
+@pytest.mark.parametrize("kind", _UNAVAILABLE_JUDGES)
+def test_judge_unavailable_leaves_pr_open_and_stops(tmp_path, monkeypatch, kind):
+    result, items, seen = _run_with_judge(
+        tmp_path, monkeypatch, lambda sid, n, vpath: _UNAVAILABLE_JUDGES[kind](vpath),
+        specs=["a.md", "b.md"])
+    assert seen["merges"] == []
+    assert result["shipped"] == []
+    assert result["stopped_at"] == "a.md"
+    assert items["a.md"]["status"] == "failed"
+    assert items["a.md"]["failure_kind"] == "judge_unavailable"
+    assert items["a.md"]["pr"] == "http://pr/a.md"
+    assert items["b.md"]["status"] == "pending"
+    # one build, two judge runs, and no --fix: this is not a rejection
+    assert seen["prompts"] == ["/ship-one a.md"] + ["/judge-shipped a.md http://pr/a.md"] * 2
+    assert len(seen["messages"]) == 1
+    assert "[judge_unavailable]" in seen["messages"][0]
+    assert "  - a.md: http://pr/a.md (" in seen["messages"][0]
+
+def test_judge_unavailable_continue_on_failure_ships_the_rest(tmp_path, monkeypatch):
+    def judge(sid, n, vpath):
+        if sid == "a.md":
+            _crash(vpath)
+        vpath.write_text(json.dumps({"ok": True, "reason": "ok"}))
+    result, items, seen = _run_with_judge(tmp_path, monkeypatch, judge,
+                                          specs=["a.md", "b.md"], stop_on_failure=False)
+    assert seen["merges"] == ["http://pr/b.md"]
+    assert result["shipped"] == ["b.md"]
+    assert result["stopped_at"] is None
+    assert items["a.md"]["failure_kind"] == "judge_unavailable"
+    assert "all shipped" not in seen["messages"][0]
+    assert "  - a.md: http://pr/a.md (" in seen["messages"][0]
+
+def test_judge_retry_that_succeeds_ships(tmp_path, monkeypatch):
+    def judge(sid, n, vpath):
+        if n == 1:
+            _crash(vpath)
+        vpath.write_text(json.dumps({"ok": True, "reason": "ok"}))
+    result, _, seen = _run_with_judge(tmp_path, monkeypatch, judge, specs=["a.md"])
+    assert result["shipped"] == ["a.md"]
+    assert seen["merges"] == ["http://pr/a.md"]
+
+def test_judge_unavailable_after_fix_does_not_merge(tmp_path, monkeypatch):
+    def judge(sid, n, vpath):
+        if n > 1:
+            _crash(vpath)
+        vpath.write_text(json.dumps({"ok": False, "reason": "missing test"}))
+    result, items, seen = _run_with_judge(tmp_path, monkeypatch, judge, specs=["a.md"])
+    assert seen["merges"] == []
+    assert items["a.md"]["failure_kind"] == "judge_unavailable"
+
+def test_stale_verdict_is_not_trusted(tmp_path, monkeypatch):
+    state = tmp_path / ".multi-ship"; state.mkdir(parents=True)
+    (state / "verdict-a.md.json").write_text(json.dumps({"ok": True, "reason": "old"}))
+    _, items, seen = _run_with_judge(tmp_path, monkeypatch, lambda sid, n, vpath: None,
+                                     specs=["a.md"])
+    assert seen["merges"] == []
+    assert items["a.md"]["failure_kind"] == "judge_unavailable"
 
 def test_quota_during_judge_still_pauses(tmp_path, monkeypatch):
     state = tmp_path / ".multi-ship"
