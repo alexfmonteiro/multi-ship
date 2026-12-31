@@ -246,15 +246,22 @@ def run_loop(repo: str, specs: list[str], cfg: Config, stop_on_failure: bool,
         _kill_caffeinate(caf)
     return {"shipped": shipped, "stopped_at": stopped_at, "paused": paused}
 
-def _judge_verdict(sid: str, iid: str, pr: str, repo: str, state_dir: Path) -> dict:
-    """Run the cold judge and return a FRESH verdict dict.
+# Reason prefix the judge skill writes when it is blocked. Matched even on
+# {"ok": true}: older copies of the skill reported a blocked judge that way.
+_JUDGE_BLOCKED_PREFIX = "judge could not run"
 
-    Fail-open per the documented contract (README: a flaky judge can't trap a
-    good run): a judge crash, an unreadable verdict, or a judge session that
-    returns without rewriting verdict-<id>.json all yield {ok: true} with a
-    fail-open reason. Freshness is checked by mtime so a stale verdict from a
-    prior round is never trusted. Quota exhaustion is NOT a judge failure — it
-    propagates so the driver pauses cleanly."""
+def _not_judged(iid: str, reason: str) -> dict:
+    sys.stderr.write(f"multi-ship: {iid} not judged: {reason}\n")
+    return {"ok": False, "judged": False, "reason": reason}
+
+def _judge_verdict(sid: str, iid: str, pr: str, repo: str, state_dir: Path) -> dict:
+    """Run the cold judge once and return a FRESH verdict dict.
+
+    A judge that could not run is neither a pass nor a rejection: a crash, a
+    missing/unreadable/malformed verdict, or a verdict from a blocked judge all
+    yield {"ok": False, "judged": False}. Freshness is checked by mtime so a
+    stale verdict from a prior round is never trusted. Quota exhaustion is NOT a
+    judge failure — it propagates so the driver pauses cleanly."""
     vpath = state_dir / f"verdict-{iid}.json"
     before = vpath.stat().st_mtime_ns if vpath.exists() else 0
     try:
@@ -262,24 +269,26 @@ def _judge_verdict(sid: str, iid: str, pr: str, repo: str, state_dir: Path) -> d
     except claude_cli.QuotaExhausted:
         raise
     except claude_cli.ClaudeError as e:
-        sys.stderr.write(f"multi-ship: judge run for {iid} failed — fail-open: {e}\n")
-        return {"ok": True, "reason": f"judge could not run — fail-open: {str(e)[:200]}"}
+        return _not_judged(iid, f"judge run failed: {_safe_error(e)}")
     if not vpath.exists() or vpath.stat().st_mtime_ns <= before:
-        sys.stderr.write(
-            f"multi-ship: judge wrote no fresh verdict for {iid} — fail-open\n")
-        return {"ok": True, "reason": "judge produced no fresh verdict — fail-open"}
+        return _not_judged(iid, "judge wrote no fresh verdict")
     try:
-        return _read_json(vpath)
-    except (json.JSONDecodeError, OSError) as e:
-        sys.stderr.write(f"multi-ship: unreadable verdict for {iid} — fail-open: {e}\n")
-        return {"ok": True, "reason": f"unreadable verdict — fail-open: {str(e)[:200]}"}
+        verdict = _read_json(vpath)
+    except (ValueError, OSError) as e:
+        return _not_judged(iid, f"unreadable verdict: {_safe_error(e)}")
+    if not isinstance(verdict, dict) or not isinstance(verdict.get("ok"), bool):
+        return _not_judged(iid, "malformed verdict: no boolean 'ok'")
+    reason = str(verdict.get("reason") or "")
+    if verdict.get("judged") is False or reason.startswith(_JUDGE_BLOCKED_PREFIX):
+        return _not_judged(iid, _safe_error(reason or _JUDGE_BLOCKED_PREFIX))
+    return verdict
 
 _SECRET_RE = re.compile(
     r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}"
     r"|(?i:bearer)\s+[A-Za-z0-9._~+/=-]{8,}"
     r"|(?i:token|secret|password|api[_-]?key)\s*[=:]\s*\S+)")
 
-def _safe_error(e: Exception, limit: int = 300) -> str:
+def _safe_error(e: Exception | str, limit: int = 300) -> str:
     """One-line, secret-masked, truncated error text for the run-log/notification."""
     msg = _SECRET_RE.sub("[redacted]", " ".join(str(e).split()))
     return msg if len(msg) <= limit else msg[:limit] + "…"
@@ -348,6 +357,14 @@ def _process_item(sid: str, repo: str, cfg: Config, state_dir: Path, run_log: Pa
     # Cold judge, with one fix retry
     for attempt in range(2):
         verdict = _judge_verdict(sid, iid, item.get("pr", ""), repo, state_dir)
+        if verdict.get("judged") is False:  # could not run: retry the judge once
+            verdict = _judge_verdict(sid, iid, item.get("pr", ""), repo, state_dir)
+        if verdict.get("judged") is False:
+            # Never merge unreviewed work: leave the PR open and fail the item.
+            runlog.set_item_status(run_log, sid, "failed",
+                                   judge_reason=verdict["reason"],
+                                   failure_kind="judge_unavailable")
+            return False
         if verdict.get("ok"):
             # Remove the build worktree first so it stops leaking AND can't hold
             # the branch open against `gh pr merge --delete-branch`.
@@ -412,9 +429,13 @@ def _end_of_run(repo: str, cfg: Config, state_dir: Path, run_log: Path,
             stop_notes = stopped_item.get("parent_notes")
     bookkeeping = [(it["id"], it["bookkeeping_error"]) for it in log["items"]
                    if it.get("status") == "shipped" and it.get("bookkeeping_error")]
+    not_judged = [(it["id"], it.get("pr"), it.get("judge_reason")) for it in log["items"]
+                  if it.get("status") == "failed"
+                  and it.get("failure_kind") == "judge_unavailable"]
     msg = endrun.format_notification(shipped, stopped_at, followups, str(run_log),
                                      followups_path, stop_kind=stop_kind,
-                                     stop_notes=stop_notes, bookkeeping=bookkeeping)
+                                     stop_notes=stop_notes, bookkeeping=bookkeeping,
+                                     not_judged=not_judged)
     if paused:
         resets = paused.get("resets_at")
         msg += ("\n\nPAUSED — Claude session quota exhausted"

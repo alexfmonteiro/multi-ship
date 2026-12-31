@@ -23,7 +23,8 @@ contracts — validate changes to them with a live dry-run on a throwaway repo.
 - **The driver stays dumb.** It routes only on `{status}` / `{ok}` files and never
   reasons about code. Anything that needs judgment is a fresh `claude -p`. Keep it
   that way — don't move model reasoning into Python.
-- **Fail-closed on build/CI, fail-open on the judge.** Preserve these invariants.
+- **Fail-closed on build/CI and on the judge.** A PR the judge could not review is
+  never merged. Preserve these invariants.
 - **No hardcoded model IDs in the workflow.** Everything resolves through
   `resolveModel(role, difficulty)` against the config's `roles` map.
 - **Cross-platform.** Don't reintroduce macOS-only assumptions; the sleep

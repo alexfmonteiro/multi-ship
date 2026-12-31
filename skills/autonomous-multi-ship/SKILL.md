@@ -74,12 +74,14 @@ Per-item state lives in `.multi-ship/item-<id>.json`; cross-item knowledge in
 
 The driver never exits via an unhandled traceback: any item error is caught, the item is
 marked `failed`, and the end-of-run notify still fires (exit 2 when stopped). When you (the
-supervising agent) are relaying a stop, distinguish two kinds:
+supervising agent) are relaying a stop, distinguish three kinds:
 
 - **Genuine failure** — a spec/build/judge problem: plan-gate REWORK, CI red the builder
   couldn't fix, judge rejected twice, a real merge conflict. The work is wrong or
   blocked. STOP and ping the operator with the reason; do not paper over it. This is what
   "stop on first failure" protects against (later items often build on earlier ones).
+- **Judge unavailable** (`judge_unavailable`) — the judge could not run after one retry, so
+  the PR is open and unreviewed. Ask the operator to review it. Do not merge it yourself.
 - **Spurious/infra hiccup** — the item's deliverable is actually fine but a mechanical
   step failed (e.g. a flaky post-merge cleanup; a PR that merged on GitHub while the
   run-log still says otherwise). Verify the real state (`gh pr view`, `git`), finish the
@@ -102,7 +104,7 @@ see it.
 ## What the driver does NOT do
 
 - Decide ordering — the operator provides it.
-- Merge red PRs or PRs the judge rejected.
+- Merge red PRs, PRs the judge rejected, or PRs the judge could not review.
 - Run from a long-lived parent session — the driver is the orchestrator; there is no
   parent Claude session holding state.
 

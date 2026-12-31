@@ -154,15 +154,17 @@ about where you point it.
   `--permission-mode bypassPermissions`: they read, modify, and commit code with
   no confirmation prompts. **Only point multi-ship at repos you own and trust.**
 - **The cold judge is the guardrail.** Nothing merges that the independent judge
-  rejected, and nothing merges red — `verify` must block until all checks
-  complete. The judge sees only the spec DoD + PR diff + CI status, never the
+  rejected or could not review, and nothing merges red — `verify` must block
+  until all checks complete. The judge sees only the spec DoD + PR diff + CI status, never the
   builder's transcript, so it can't be talked into approving by the same context
   that wrote the code.
 - **One fix-retry, then stop.** A rejected item gets exactly one fix attempt and
   re-judge. A second rejection stops the run (or skips the item with
   `--continue-on-failure`). Nothing half-shipped is left merged.
-- **Fail-closed on build/CI, fail-open on the judge.** A flaky judge can't trap a
-  good run; a red build can't sneak through.
+- **Fail-closed on build/CI and on the judge.** A red build can't sneak through. If
+  the judge can't run, the driver retries it once, then leaves the PR open, records
+  `failure_kind: judge_unavailable`, and stops the run (or skips the item with
+  `--continue-on-failure`). The notification names the PR to review by hand.
 - **Your working tree is respected.** The driver snapshots the parent checkout
   (HEAD, branch, dirty files) at start and compares it at end of run. A branch
   switch, a non-fast-forward HEAD change, or new dirty files are reported as a
@@ -362,7 +364,9 @@ multi-ship <specs...>  →  driver:
           ↳ writes .multi-ship/verdict-<id>.json {ok, reason}
           ok=false → driver re-dispatches /ship-one --fix "<reason>" → re-judge
           still ok=false after 1 retry → stop + notify (nothing merged)
-          judge error / no fresh verdict → fail-open: log, proceed to merge
+          judge could not run (crash, no usable verdict, blocked) → retry
+            the judge once → still not judged: leave the PR open,
+            failure_kind=judge_unavailable, stop (or continue) + notify
 
     4. driver merges (deterministic shell):
           gh pr merge --squash --delete-branch
@@ -385,7 +389,7 @@ multi-ship <specs...>  →  driver:
 | Skill | Invoked by | What it does |
 |---|---|---|
 | `ship-one` | Driver (fresh `claude -p`) | Reads HANDOFF, builds via the configured workflow, opens PR, drives CI to cold-green, triages the reviewer, stops before merge. Writes `item-<id>.json`. |
-| `judge-shipped` | Driver (fresh cold `claude -p`) | Cold-reads only spec DoD + PR diff + CI status. Returns `verdict-<id>.json {ok, reason}`. Fail-open on any hard blocker. |
+| `judge-shipped` | Driver (fresh cold `claude -p`) | Cold-reads only spec DoD + PR diff + CI status. Returns `verdict-<id>.json {ok, reason}`, with `judged: false` on any hard blocker. |
 | `dream-run` | Driver at end-of-run (gated) | Mines HANDOFF + item reports for durable knowledge; drafts proposed CLAUDE.md gotchas and memory additions into `dream-proposals.md`. Never edits any file directly — the operator decides what to promote. |
 | `mixed-model-burst` | `ship-one` (as a Workflow) | Scout → read → plan → diverse panel (REWORK blocks if ≥2 lenses reject) → coder in worktree → adversarial verify. Parametrized: all model IDs come from the `roles` config map. |
 
@@ -400,7 +404,7 @@ All per-run state lives in `.multi-ship/` at the repo root (gitignored):
 | `run-log.json` | Ordered item list, per-item status, stop-on-failure setting, notification surface. Written fail-closed before item 1. A quota pause records `paused_reason`/`resets_at` on the item (kept `pending`). |
 | `HANDOFF.md` | Fixed-schema append-only doc shared across all items: *Discovered knowledge*, *Errors and fixes*, *Live resources*, *Design decisions*, *Open notes*. |
 | `item-<id>.json` | Per-item report written by `ship-one`: status, PR URL, branch, DoD array, files touched, follow-ups, CI tail, parent notes, and (on failure) a `failure_kind`. |
-| `verdict-<id>.json` | Per-item judge verdict written by `judge-shipped`: `{ok, reason}`. |
+| `verdict-<id>.json` | Per-item judge verdict written by `judge-shipped`: `{ok, reason}`, plus `judged: false` when the judge was blocked. |
 | `dream-proposals.md` | Proposed CLAUDE.md and memory additions from `dream-run`. Operator-reviewed; never auto-applied. |
 | `followups.md` | Follow-up items collected from all item reports at end-of-run. |
 
